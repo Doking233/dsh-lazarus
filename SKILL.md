@@ -147,6 +147,9 @@ k 的 origin 与会话不一致时按它的规矩不校准（跨路由/跨 provi
 `integrity.verdict` 分四档：`完整`（可能带乱序）/ `有损伤`（坏帧、坏行、缺号、重号任一）/ `序号不可用`（一条数字 seq 都没有）/ `没有会话头`。
 
 序号审计三个字段：`seqNonNumeric`（有 seq 但不是数字）、`seqMissingCount` / `seqMissingTypes`（没有 seq 字段的按类型归类）、`seqUnusable`。
+`seqUnusable` 与 `status` 必须同源（都用 `seqs.length === 0 && events.length > 1`）。第四轮审查挑出过旧版不一致：
+字段写 `seqs.length === 0`、status 写带 `events > 1` 的版本，于是「只有一条 session 头」的日志会同时给出
+`status: "完整"` + `seqUnusable: true` + verdict「完整且干净」。一条会话头本来就没有序号可言，报完整是对的。
 实测 7 份真日志：min 全为 0，**只有 session 头没有 seq**（7/7）。这是样本规律不是规范，所以 `seqGaps` 只算 min..max 之间的空位，
 `seqMin` 单独给出——把样本当规范去报错，误报比漏报更麻烦。
 判据只有一条：**不能让「这扇窗只有 4000 事件」和「这扇窗少了 2000 事件」在输出上长得一样。** 也**不能让部分数据冒充完整数据**：空白帧（解压成功、一行事件都没有）以前会因为「没有异常」被判干净，现在没有 session 头就直接写「没有会话头」。

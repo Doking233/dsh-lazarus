@@ -369,3 +369,39 @@ test("③ --window 只影响预算，不影响 integrity", () => {
     cleanup();
   }
 });
+
+test("③ seqUnusable 与 status 同源：只有会话头时不许自相矛盾（知遥反例）", () => {
+  // events=1、seqs=0：以前 status 用 (seqs===0 && events>1) 判、字段用 (seqs===0)，
+  // 会出现 status「完整」+ seqUnusable true + verdict「完整且干净」三个字段互打架。
+  const { file, cleanup } = tmpFile(frame('{"type":"session","seq":0}'));
+  try {
+    const r = scan(file);
+    assert.equal(r.events, 1);
+    assert.equal(r.integrity.seqUnusable, false, "只有一条会话头不算「序号不可用」");
+    assert.equal(r.integrity.status, "完整");
+    assert.ok(!(r.integrity.status === "完整" && r.integrity.seqUnusable === true), "两个字段必须同源");
+  } finally {
+    cleanup();
+  }
+});
+
+test("③ seqUnusable 与 status 同源：三份样本都不许矛盾", () => {
+  const cases = [
+    ["只有会话头", '{"type":"session","seq":0}'],
+    ["事件没有 seq", ['{"type":"session","seq":0}', '{"type":"user/message"}', '{"type":"turn/end"}'].join(NL)],
+    ["seq 全是字符串", ['{"type":"session","seq":0}', '{"type":"user/message","seq":"1"}', '{"type":"turn/end","seq":"2"}'].join(NL)],
+  ];
+  for (const [name, text] of cases) {
+    const { file, cleanup } = tmpFile(frame(text));
+    try {
+      const r = scan(file);
+      const bad = r.integrity.status === "完整" && r.integrity.seqUnusable === true;
+      assert.ok(!bad, `${name}：status 说完整，seqUnusable 却说算不出来`);
+      if (r.integrity.status === "序号不可用") {
+        assert.equal(r.integrity.seqUnusable, true, `${name}：status 说序号不可用，字段要跟上`);
+      }
+    } finally {
+      cleanup();
+    }
+  }
+});

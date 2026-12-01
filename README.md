@@ -137,6 +137,11 @@ node scripts/rescue.mjs verify <年表.md> <sid前缀|日志路径>
 现在单列一档 `status: "序号不可用"`，并给出三个审计字段：`seqNonNumeric`（有 seq 但不是数字）、
 `seqMissingCount` + `seqMissingTypes`（根本没有 seq 字段的，按事件类型归类）、`seqUnusable`（一条数字 seq 都没有）。
 
+`seqUnusable` 和 `status` 用同一个判断（`seqs.length === 0 && events.length > 1`）。
+第四轮审查挑出过这里的不一致：字段原来写 `seqs.length === 0`、status 用的是带 `events > 1` 的版本，
+于是一份只有 session 头的日志会同时吐出 `status: "完整"` + `seqUnusable: true` + verdict「完整且干净」，
+三个字段互相打架。只有一条会话头不是「序号算不出来」，它本来就是零事件，报完整是对的。
+
 关于「第一条带序号的事件必须是 0」：7 份真日志实测 min 全为 0、且**只有 session 头没有 seq**（7/7 一致）。
 这是样本规律，还不是格式规范，所以 `seqGaps` 只算 min..max 之间的空位，min 之前的不算缺口；
 但 `seqMin` 会摆出来，让人自己判断。把样本规律当规范去报错，误报比漏报更麻烦。

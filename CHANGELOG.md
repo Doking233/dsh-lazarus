@@ -6,6 +6,28 @@
 README 讲「怎么用、为什么这么设计」，这里只记「哪天动了什么」。
 两边分工：想知道某个数为什么长这样，去 README；想知道它是哪次改出来的，来这里。
 
+## 2026-12-01（第四轮）
+
+知遥静态复核 `2012d38`，通过，另挑出一处代码内部不一致：`scan()` 里 `const seqUnusable = seqs.length === 0 && events.length > 1;`
+用于算 `status`，返回体里却写 `seqUnusable: seqs.length === 0`。同一份日志会有两个说法。
+
+### 修复
+
+- **`seqUnusable` 与 `status` 同源**。只有一条 `session` 头时（events=1、seqs=0），旧代码给出
+  `status: "完整"` + `seqUnusable: true` + verdict「完整且干净」，三个字段互相矛盾。现在返回体直接复用
+  IIFE 内算好的 `seqUnusable`。判据：**同一份数据里的两个字段不许各说各话。**
+- **删掉 `seqFirst`**：创建并写入，但后续没有任何地方读它。
+
+### 测试
+
+24 → 26 条。新增两条钉住这处一致性：只有会话头时 `seqUnusable === false` 且不再与 `status` 打架；
+三份样本（只有会话头 / 事件没有 seq / seq 全是字符串）逐个检查两个字段不矛盾。
+
+### 不变
+
+三条待确认照旧不猜：DSH 是否规定第一条带序号的事件必须从 0 起、除 `session` 头外还有哪些事件类型允许没有 seq、
+`budget` 在拿不到 `maxTokens` 时退化成字符串要不要统一类型（现存输出契约，没有迁移方案前不动）。
+
 ## 2026-12-01（第三轮）
 
 知遥复审 `d29f7e9` 通过，另外提了一个边界：`seqs` 用 `filter(Number.isFinite)` 会把不可用的序号静默丢掉。
