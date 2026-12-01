@@ -371,12 +371,14 @@ test("③ --window 只影响预算，不影响 integrity", () => {
 });
 
 test("③ seqUnusable 与 status 同源：只有会话头时不许自相矛盾（知遥反例）", () => {
-  // events=1、seqs=0：以前 status 用 (seqs===0 && events>1) 判、字段用 (seqs===0)，
-  // 会出现 status「完整」+ seqUnusable true + verdict「完整且干净」三个字段互打架。
-  const { file, cleanup } = tmpFile(frame('{"type":"session","seq":0}'));
+  // 样本必须用真形状：七份真日志实测 session 头本身没有 seq。
+  // 早先这里写成 {"type":"session","seq":0}，seqs.length 就成了 1，
+  // 旧错误表达式 seqs.length === 0 也返回 false —— 测试看着认真，其实抓不到回归。
+  const { file, cleanup } = tmpFile(frame('{"type":"session","version":4}'));
   try {
     const r = scan(file);
-    assert.equal(r.events, 1);
+    assert.equal(r.events, 1, "只有一条事件");
+    assert.equal(r.seqCount, 0, "一条带数字 seq 的事件都没有");
     assert.equal(r.integrity.seqUnusable, false, "只有一条会话头不算「序号不可用」");
     assert.equal(r.integrity.status, "完整");
     assert.ok(!(r.integrity.status === "完整" && r.integrity.seqUnusable === true), "两个字段必须同源");
@@ -387,7 +389,7 @@ test("③ seqUnusable 与 status 同源：只有会话头时不许自相矛盾�
 
 test("③ seqUnusable 与 status 同源：三份样本都不许矛盾", () => {
   const cases = [
-    ["只有会话头", '{"type":"session","seq":0}'],
+    ["只有会话头（真形状：session 头没有 seq）", '{"type":"session","version":4}'],
     ["事件没有 seq", ['{"type":"session","seq":0}', '{"type":"user/message"}', '{"type":"turn/end"}'].join(NL)],
     ["seq 全是字符串", ['{"type":"session","seq":0}', '{"type":"user/message","seq":"1"}', '{"type":"turn/end","seq":"2"}'].join(NL)],
   ];
