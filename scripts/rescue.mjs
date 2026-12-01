@@ -290,7 +290,28 @@ function scan(file, opts = {}) {
   const { events, frames, failed, failedFrames, declaredVersion, hasSessionHeader, malformedLines, malformedLineNumbers } =
     readSession(file);
   // 坏帧警告只在 readSession 层打一次（四个命令都受益），这里不再重复打一遍
-  const seqs = events.map((e) => e.seq).filter(Number.isFinite);
+  // seq 审计：以前是 `events.map(e => e.seq).filter(Number.isFinite)`，
+  // 非数字或缺失的 seq 被静默丢掉 —— 整份日志 seq 全是字符串时 seqs 为空，
+  // 缺号/重号/乱序都是 0，报告写「完整且干净」。丢掉的正好是「我这里有问题」的证据。
+  // 现在分开记：有数字 seq 的、有 seq 但不是数字的、根本没有 seq 这个字段的。
+  const seqFirst = [];
+  const seqs = [];
+  let seqNonNumeric = 0;
+  const seqMissingTypes = new Map();
+  for (const e of events) {
+    const has = e && Object.prototype.hasOwnProperty.call(e, "seq");
+    if (!has) {
+      const t = String((e && e.type) || "(无 type)");
+      seqMissingTypes.set(t, (seqMissingTypes.get(t) || 0) + 1);
+      continue;
+    }
+    if (Number.isFinite(e.seq)) {
+      if (seqs.length === 0) seqFirst.push(e);
+      seqs.push(e.seq);
+    } else {
+      seqNonNumeric++;
+    }
+  }
   const turns = new Set();
   const chars = {};
   const userMsgs = [];
@@ -353,6 +374,9 @@ function scan(file, opts = {}) {
     if (i > 0 && q < seqs[i - 1]) seqOutOfOrder++;
   }
   const uniqSorted = [...seqSet].sort((a, b) => a - b);
+  // 只看 min..max 之间的缺口，min 之前的不算：DSH 保证第一条带序号的事件是 0 这件事
+  // 目前只有 7 份样本支持（全是 min=0），不是规范。所以单独给一个 minSeq 字段让人看得见，
+  // 但**不**把 min>0 算成缺号 —— 那会把「样本规律」当成「格式规定」，误报比漏报更麻烦。
   const seqGaps = uniqSorted.length ? uniqSorted[uniqSorted.length - 1] - uniqSorted[0] + 1 - uniqSorted.length : 0;
   const gapSamples = [];
   for (let i = 1; i < uniqSorted.length && gapSamples.length < 5; i++) {
@@ -381,7 +405,10 @@ function scan(file, opts = {}) {
       //   完整性看有没有**丢东西**——坏帧、坏行、缺号、重号，任一为真就是残的。
       //   乱序只是顺序错了，序号一个不少、事件一条不缺，数据是完整的。
       // 知遥反例 [0,2,1] 逼出这一层：按相邻比较会把乱序误报成缺号，结论就跟着错。
-      const lost = failed > 0 || (malformedLines ?? 0) > 0 || seqGaps > 0 || seqDups > 0;
+      // seqUnusable：一个数字 seq 都没有（全缺失或全是字符串）。这时三个计数都是 0，
+      // 但那个 0 不是「没有缺口」，是「算不出来」。两种 0 不许长得一样。
+      const seqUnusable = seqs.length === 0 && events.length > 1;
+      const lost = failed > 0 || (malformedLines ?? 0) > 0 || seqGaps > 0 || seqDups > 0 || seqUnusable;
       return {
         hasSessionHeader,
         failedFrames: failed,
@@ -391,17 +418,27 @@ function scan(file, opts = {}) {
         seqDups,
         seqOutOfOrder,
         seqGapSamples: gapSamples,
+        // 审计：序号本身可不可信。三个都为 0/空 才算「序号这一层没有疑点」
+        seqNonNumeric,
+        seqMissingCount: [...seqMissingTypes.values()].reduce((a, b) => a + b, 0),
+        seqMissingTypes: [...seqMissingTypes].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([type, n]) => ({ type, n })),
+        seqMin: uniqSorted.length ? uniqSorted[0] : null,
+        seqMax: uniqSorted.length ? uniqSorted[uniqSorted.length - 1] : null,
+        // 一个数字 seq 都没有：缺号/重号/乱序必然全 0，这个 0 没有意义
+        seqUnusable: seqs.length === 0,
         // 三档：没有会话头（连是不是会话都不确定）/ 有损伤（丢过东西）/ 完整（乱序不影响这一档）
-        status: !hasSessionHeader ? "没有会话头" : lost ? "有损伤" : "完整",
+        status: !hasSessionHeader ? "没有会话头" : seqUnusable ? "序号不可用" : lost ? "有损伤" : "完整",
         verdict: !hasSessionHeader
           ? `没有会话头：这份文件不是完整会话日志，能读出 ${events.length} 条事件，结论只在残卷范围内成立`
-          : lost
-            ? `有损伤：坏帧 ${failed} / 坏行 ${malformedLines ?? 0} / 缺号 ${seqGaps} / 重号 ${seqDups}${
-                seqOutOfOrder ? ` / 乱序 ${seqOutOfOrder}` : ""
-              }；下面的账是少的`
-            : seqOutOfOrder > 0
-              ? `完整（无坏帧、无坏行、无缺号、无重号），但顺序乱了 ${seqOutOfOrder} 处，序号一个没丢`
-              : "完整且干净（无坏帧、无坏行、无缺号、无重号、无乱序）",
+          : seqUnusable
+            ? `序号算不出来：${events.length} 条事件里没有一条带数字 seq（缺 ${seqMissingTypes.size ? [...seqMissingTypes].map(([t, n]) => t + "×" + n).join("、") : "无"}，非数字 ${seqNonNumeric}），缺号/重号/乱序这三个 0 不可信`
+            : lost
+              ? `有损伤：坏帧 ${failed} / 坏行 ${malformedLines ?? 0} / 缺号 ${seqGaps} / 重号 ${seqDups}${
+                  seqOutOfOrder ? ` / 乱序 ${seqOutOfOrder}` : ""
+                }；下面的账是少的`
+              : seqOutOfOrder > 0
+                ? `完整（无坏帧、无坏行、无缺号、无重号），但顺序乱了 ${seqOutOfOrder} 处，序号一个没丢`
+                : "完整且干净（无坏帧、无坏行、无缺号、无重号、无乱序）",
       };
     })(),
     userMessages: {

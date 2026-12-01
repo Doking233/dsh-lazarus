@@ -290,3 +290,82 @@ test("② 坏帧也算损伤，结论不能写「完整且干净」", () => {
     cleanup();
   }
 });
+
+
+// ── 2026-12-01 第三轮：序号本身可不可信 ──
+// 知遥发现的边界：seq 被静默 filter 掉时，缺号/重号/乱序必然全 0，
+// 而全 0 会被读成「干净」。那个 0 不是「没有缺口」，是「算不出来」。
+
+test("③ seq 全是字符串时不能报完整（知遥反例）", () => {
+  const text = [
+    '{"type":"session","version":4}',
+    '{"type":"user/message","seq":"1"}',
+    '{"type":"assistant/message","seq":"2"}',
+  ].join(NL);
+  const { file, cleanup } = tmpFile(frame(text));
+  try {
+    const r = scan(file, {});
+    assert.equal(r.integrity.seqNonNumeric, 2, "有 seq 但不是数字的要计数");
+    assert.equal(r.integrity.seqUnusable, true, "没有一条数字 seq，三个 0 不可信");
+    assert.equal(r.integrity.status, "序号不可用");
+    assert.match(r.integrity.verdict, /序号算不出来/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("③ 事件根本没有 seq 字段时，按类型统计", () => {
+  const text = [
+    '{"type":"session","version":4}',
+    '{"type":"user/message"}',
+    '{"type":"user/message"}',
+    '{"type":"assistant/message"}',
+  ].join(NL);
+  const { file, cleanup } = tmpFile(frame(text));
+  try {
+    const r = scan(file, {});
+    assert.equal(r.integrity.seqMissingCount, 4, "session 和三条消息都没有 seq");
+    const types = r.integrity.seqMissingTypes.map((x) => x.type);
+    assert.ok(types.includes("session"), "session 头本来就没有 seq，要如实列出来");
+    assert.equal(r.integrity.status, "序号不可用");
+  } finally {
+    cleanup();
+  }
+});
+
+test("③ seq 从 1 开始不算缺号，但 min 要看得见", () => {
+  // DSH 是不是保证从 0 起，只有七份样本支持，不是规范。所以不报缺号，只报 min。
+  const text = ['{"type":"session","seq":1}', '{"type":"x","seq":2}', '{"type":"x","seq":3}'].join(NL);
+  const { file, cleanup } = tmpFile(frame(text));
+  try {
+    const r = scan(file, {});
+    assert.equal(r.integrity.seqGaps, 0, "min 之前的空位不算缺口，样本规律不是规范");
+    assert.equal(r.integrity.seqMin, 1, "但最小值要摆出来，让人自己判断");
+    assert.equal(r.integrity.status, "完整");
+  } finally {
+    cleanup();
+  }
+});
+
+test("③ --window 只影响预算，不影响 integrity", () => {
+  // budget 只有在日志里能拿到 maxTokens（有 request/header）时才是对象，
+  // 否则退化成一个字符串说明——这个用例要测对象那一支，所以得带 header。
+  const text = [
+    '{"type":"session","seq":0}',
+    '{"type":"request/header","seq":1,"data":{"config":{"maxTokens":256000}}}',
+    '{"type":"x","seq":2}',
+  ].join(NL);
+  const { file, cleanup } = tmpFile(frame(text));
+  try {
+    const a = scan(file, { window: 100000 });
+    const b = scan(file, { window: 200000 });
+    assert.deepEqual(a.integrity, b.integrity, "完整性统计和窗口大小是两条独立路径");
+    assert.notEqual(
+      a.budget && a.budget.messagesCap,
+      b.budget && b.budget.messagesCap,
+      "预算上限要跟着 window 变",
+    );
+  } finally {
+    cleanup();
+  }
+});
