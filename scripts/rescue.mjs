@@ -100,9 +100,10 @@ function readSession(file) {
   });
   if (malformedLines.length > 0) {
     process.stderr.write(
-      `警告：${file} 有 ${malformedLines.length} 行 JSON 解析失败（解压后行号 ${malformedLines
+      `警告：${file} 有 ${malformedLines.length} 行 JSON 解析失败（第 ${malformedLines
         .slice(0, 5)
-        .join(", ")}），这些行里的事件没被读进来\n`,
+        .map((i) => i + 1)
+        .join(", ")} 行，从 1 起算），这些行里的事件没被读进来\n`,
     );
   }
   const head = events.find((e) => e.type === "session");
@@ -114,8 +115,12 @@ function readSession(file) {
     failedFrames,
     declaredVersion: head?.version ?? null,
     meta: head ?? null,
+    // 没有 session 头就不是一份完整会话日志。readSession 不因此抛错（残卷里的事件仍有分析价值），
+    // 但调用方必须知道这份数据是残的，否则「能读出 4000 条事件」会被当成「这扇窗只有 4000 条」。
+    hasSessionHeader: Boolean(head),
     malformedLines: malformedLines.length,
-    malformedLineIndexes: malformedLines.slice(0, 20),
+    // 1 起算的行号：给人看的数直接用「第几行」，省得每次都要问是从 0 还是从 1
+    malformedLineNumbers: malformedLines.slice(0, 20).map((i) => i + 1),
   };
 }
 
@@ -282,7 +287,7 @@ function textOf(v) {
 
 
 function scan(file, opts = {}) {
-  const { events, frames, failed, failedFrames, declaredVersion, malformedLines, malformedLineIndexes } =
+  const { events, frames, failed, failedFrames, declaredVersion, hasSessionHeader, malformedLines, malformedLineNumbers } =
     readSession(file);
   // 坏帧警告只在 readSession 层打一次（四个命令都受益），这里不再重复打一遍
   const seqs = events.map((e) => e.seq).filter(Number.isFinite);
@@ -335,20 +340,23 @@ function scan(file, opts = {}) {
   // ③ seq 完整性：日志是按 seq 单调写的，缺号/重号/乱序说明中间丢过事件或被拼过。
   // 只统计不中止——缺口本身不影响后面的账，但它必须出现在报告里，
   // 否则「这扇窗只有 4000 事件」和「这扇窗少了 2000 事件」在输出上长得一模一样。
-  let seqGaps = 0;
+  //
+  // 缺号按「去重后排序」算，不能比相邻两个：seq [0,2,1] 里 0→2 看着像丢了 1，
+  // 可 1 明明在后面出现过，一个序号都没丢。相邻比较会把乱序误报成缺号（2026-12-01 知遥反例）。
   let seqDups = 0;
   let seqOutOfOrder = 0;
-  const gapSamples = [];
-  const seen = new Set();
+  const seqSet = new Set();
   for (let i = 0; i < seqs.length; i++) {
     const q = seqs[i];
-    if (seen.has(q)) seqDups++;
-    else seen.add(q);
+    if (seqSet.has(q)) seqDups++;
+    else seqSet.add(q);
     if (i > 0 && q < seqs[i - 1]) seqOutOfOrder++;
-    if (i > 0 && q > seqs[i - 1] + 1) {
-      seqGaps += q - seqs[i - 1] - 1;
-      if (gapSamples.length < 5) gapSamples.push(`${seqs[i - 1]}→${q}`);
-    }
+  }
+  const uniqSorted = [...seqSet].sort((a, b) => a - b);
+  const seqGaps = uniqSorted.length ? uniqSorted[uniqSorted.length - 1] - uniqSorted[0] + 1 - uniqSorted.length : 0;
+  const gapSamples = [];
+  for (let i = 1; i < uniqSorted.length && gapSamples.length < 5; i++) {
+    if (uniqSorted[i] > uniqSorted[i - 1] + 1) gapSamples.push(`${uniqSorted[i - 1]}→${uniqSorted[i]}`);
   }
 
   const totalChars =
@@ -368,19 +376,34 @@ function scan(file, opts = {}) {
     totalChars,
     framesFailed: { count: failed, indexes: failedFrames.slice(0, 20), total: frames },
     // 解压成功但 JSON 坏掉的行：事件数会比帧里装的少，这个字段是唯一的凭证
-    integrity: {
-      malformedLines: malformedLines ?? 0,
-      malformedLineIndexes: malformedLineIndexes ?? [],
-      seqGaps,
-      seqDups,
-      seqOutOfOrder,
-      seqGapSamples: gapSamples,
-      // 一句话结论：干净时说干净，不干净时把三个数摊开
-      verdict:
-        (malformedLines ?? 0) === 0 && seqGaps === 0 && seqDups === 0 && seqOutOfOrder === 0
-          ? "干净（无坏行、无缺号、无重号、无乱序）"
-          : `有损伤：坏行 ${malformedLines ?? 0} / 缺号 ${seqGaps} / 重号 ${seqDups} / 乱序 ${seqOutOfOrder}`,
-    },
+    integrity: (() => {
+      // 「完整性」和「顺序」是两件事，别混成一个结论：
+      //   完整性看有没有**丢东西**——坏帧、坏行、缺号、重号，任一为真就是残的。
+      //   乱序只是顺序错了，序号一个不少、事件一条不缺，数据是完整的。
+      // 知遥反例 [0,2,1] 逼出这一层：按相邻比较会把乱序误报成缺号，结论就跟着错。
+      const lost = failed > 0 || (malformedLines ?? 0) > 0 || seqGaps > 0 || seqDups > 0;
+      return {
+        hasSessionHeader,
+        failedFrames: failed,
+        malformedLines: malformedLines ?? 0,
+        malformedLineNumbers: malformedLineNumbers ?? [],
+        seqGaps,
+        seqDups,
+        seqOutOfOrder,
+        seqGapSamples: gapSamples,
+        // 三档：没有会话头（连是不是会话都不确定）/ 有损伤（丢过东西）/ 完整（乱序不影响这一档）
+        status: !hasSessionHeader ? "没有会话头" : lost ? "有损伤" : "完整",
+        verdict: !hasSessionHeader
+          ? `没有会话头：这份文件不是完整会话日志，能读出 ${events.length} 条事件，结论只在残卷范围内成立`
+          : lost
+            ? `有损伤：坏帧 ${failed} / 坏行 ${malformedLines ?? 0} / 缺号 ${seqGaps} / 重号 ${seqDups}${
+                seqOutOfOrder ? ` / 乱序 ${seqOutOfOrder}` : ""
+              }；下面的账是少的`
+            : seqOutOfOrder > 0
+              ? `完整（无坏帧、无坏行、无缺号、无重号），但顺序乱了 ${seqOutOfOrder} 处，序号一个没丢`
+              : "完整且干净（无坏帧、无坏行、无缺号、无重号、无乱序）",
+      };
+    })(),
     userMessages: {
       all: userMsgs.length,
       real: real.length,

@@ -146,7 +146,7 @@ test("② 坏 JSON 行被跳过，但计数与行号要报出来", () => {
     const r = readSession(file);
     assert.equal(r.events.length, 2, "好的两行照常解析");
     assert.equal(r.malformedLines, 1, "坏行必须计数");
-    assert.deepEqual(r.malformedLineIndexes, [1], "还要指出是第几行");
+    assert.deepEqual(r.malformedLineNumbers, [2], "行号从 1 起算，第 2 行坏");
   } finally {
     cleanup();
   }
@@ -176,11 +176,11 @@ test("③ seq 缺号 / 重号 / 乱序三个数都要算出来（不中止扫描
   const { file, cleanup } = tmpFile(frame(text));
   try {
     const r = scan(file, {});
-    assert.equal(r.integrity.seqGaps, 3, "缺号数 = 跳过的 seq 个数，不是缺口段数");
+    assert.equal(r.integrity.seqGaps, 2, "只缺 2 和 4 两个序号：按去重排序算，不按相邻比较");
     assert.equal(r.integrity.seqDups, 1);
     assert.equal(r.integrity.seqOutOfOrder, 1);
     assert.equal(r.events, 5, "有缺口也要照常把扫描跑完");
-    assert.match(r.integrity.verdict, /缺号 3/);
+    assert.match(r.integrity.verdict, /缺号 2/);
   } finally {
     cleanup();
   }
@@ -194,7 +194,7 @@ test("③ 干净日志的 verdict 要写「干净」，别让人猜", () => {
     assert.equal(r.integrity.seqGaps, 0);
     assert.equal(r.integrity.seqDups, 0);
     assert.equal(r.integrity.seqOutOfOrder, 0);
-    assert.match(r.integrity.verdict, /^干净/);
+    assert.match(r.integrity.verdict, /^完整且干净/);
   } finally {
     cleanup();
   }
@@ -227,5 +227,66 @@ test("⑥ 注入配置：合法 JSON 但不是数组时，继续试下一个候�
     assert.ok(!out.includes("对象包起来的写法"), "不符合规范的写法不能被吃进白名单");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ── 2026-12-01 第二轮审查补的边界 ──
+// 知遥提的两个反例：乱序被误报成缺号、没有会话头却报「干净」。
+
+test("③ 反例 [0,2,1]：乱序不该被算成缺号（知遥反例）", () => {
+  // 相邻比较会在 0→2 时报「缺 1」，可 1 明明在后面出现过，一个序号都没丢。
+  const text = ['{"type":"session","seq":0}', '{"type":"x","seq":2}', '{"type":"x","seq":1}'].join(NL);
+  const { file, cleanup } = tmpFile(frame(text));
+  try {
+    const r = scan(file, {});
+    assert.equal(r.integrity.seqGaps, 0, "一个序号都没丢，缺口必须是 0");
+    assert.equal(r.integrity.seqDups, 0);
+    assert.equal(r.integrity.seqOutOfOrder, 1, "2→1 才是真的乱序");
+    assert.equal(r.integrity.status, "完整", "乱序不算损伤，这一档仍然是完整");
+    assert.match(r.integrity.verdict, /顺序乱了 1 处/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("③ 纯乱序 [5,4,3]：零缺号零重号，只有乱序", () => {
+  const text = ['{"type":"x","seq":5}', '{"type":"x","seq":4}', '{"type":"x","seq":3}'].join(NL);
+  const { file, cleanup } = tmpFile(frame(text));
+  try {
+    const r = scan(file, {});
+    assert.equal(r.integrity.seqGaps, 0);
+    assert.equal(r.integrity.seqDups, 0);
+    assert.equal(r.integrity.seqOutOfOrder, 2);
+  } finally {
+    cleanup();
+  }
+});
+
+test("② 没有会话头时不能报「干净」（知遥反例）", () => {
+  // 合法 zstd 帧，解压出来是空白，没有 session 头
+  const { file, cleanup } = tmpFile(frame("   " + NL + NL));
+  try {
+    const r = readSession(file);
+    assert.equal(r.hasSessionHeader, false, "没有 session 头要能看出来");
+    const s = scan(file, {});
+    assert.equal(s.integrity.hasSessionHeader, false);
+    assert.equal(s.integrity.status, "没有会话头");
+    assert.match(s.integrity.verdict, /不是完整会话日志/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("② 坏帧也算损伤，结论不能写「完整且干净」", () => {
+  const good = frame(['{"type":"session","seq":0}', '{"type":"x","seq":1}'].join(NL));
+  const bad = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01]);
+  const { file, cleanup } = tmpFile(Buffer.concat([good, bad]));
+  try {
+    const r = scan(file, {});
+    assert.equal(r.integrity.failedFrames, 1);
+    assert.equal(r.integrity.status, "有损伤");
+    assert.match(r.integrity.verdict, /坏帧 1/);
+  } finally {
+    cleanup();
   }
 });

@@ -120,10 +120,13 @@ node scripts/rescue.mjs verify <年表.md> <sid前缀|日志路径>
 | 形态 | 现在的行为 |
 |---|---|
 | 空文件 / 找不到 zstd 帧 | `readSession` 直接抛错，不产出「零事件零错误」的空报告 |
-| 解压成功、JSON 坏掉的行 | 跳过但计数：`malformedLines` + `malformedLineIndexes`，同时打 stderr |
+| 解压成功、JSON 坏掉的行 | 跳过但计数：`malformedLines` + `malformedLineNumbers`（从 1 起算，stderr 也写「第 N 行」而不是 0 起的索引），同时打 stderr |
 | seq 缺号 / 重号 / 乱序 | `scan()` 输出 `integrity` 段（三个计数 + 缺口样例），**只统计不中止** |
+| 没有 session 头 | `integrity.hasSessionHeader: false` + `status: "没有会话头"`，结论只在残卷范围内成立 |
 
-`integrity.verdict` 一句话给结论：干净时写「干净（无坏行、无缺号、无重号、无乱序）」，不干净时把四个数摊开。判据只有一条：**不能让「这扇窗只有 4000 事件」和「这扇窗少了 2000 事件」在输出上长得一样。**
+`integrity.verdict` 一句话给结论，分三档：`完整`（可能带乱序）/ `有损伤`（真丢了东西：坏帧、坏行、缺号、重号任一）/ `没有会话头`。判据只有一条：**不能让「这扇窗只有 4000 事件」和「这扇窗少了 2000 事件」在输出上长得一样。**
+
+缺号按**去重排序后的序号集合**算（`max - min + 1 - 唯一数`），不按相邻比较。知遥给的 `[0,2,1]` 在相邻比较下会同时报「缺号 1」和「乱序 1」，其实一个序号都没丢；`[0,1,5,5,3]` 相邻比较报缺 3 个，实际只缺 2 和 4。现在乱序只影响 `seqOutOfOrder`，不改完整性结论。
 
 ---
 
