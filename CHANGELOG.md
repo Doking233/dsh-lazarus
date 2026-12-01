@@ -3,6 +3,36 @@
 按日期倒序。格式借 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的分组，
 但本项目还没发版本号，所以用日期分段，不用 `v1.2.3`。
 
+## 2026-12-01（日志修活）
+
+不是改代码，是第一次**修活**一份被判「损坏」的会话日志，并把结论写回文档。
+
+大姐窗 `session-53a37b4d`（55.6 MB / 18,119 帧 / 47,843 事件）重启后打开报
+`SessionFormatError: compaction cannot shadow the protected system head`。
+日志本身没有坏帧、没有坏行、seq 密集完整——是**内容级**的错，不是文件级。
+
+成因：90 条 `compaction/summary` 的 `shadowedSeqs[0]` 与 `shadowedRange.start` 都是
+`40,542`，也就是它们记录时那个受保护的系统头；而那 90 次压缩的 `compaction/end` 全部带
+`error`（`surface replace: node 0 holds the system prompt and may be rewritten only by a
+system/message over exactly that node`），头从来没被换掉。后来头换到 `46,179`，
+这 90 条就成了指向当前头的悬空引用。
+
+修法：逐条 `shadowedSeqs.slice(1)` + `shadowedRange.start = shadowedSeqs[0]`。
+**事件一条不删、seq 一个不动**（`seq` 必须等于数组下标，删一条要重编号几万条并改写所有引用）。
+
+验证：改前受保护头违规 90 条、端点错误 0；改后 0 / 0。帧 18,119、行 47,844、事件 47,844、
+seq 密集性 true、头终值 46,179 全部不变；逐字段 diff 恰好 90 条，除那两个字段外零差异。
+落地后 `readSession` 复检坏帧 0 / 坏行 0 / lastSeq 47,842。
+
+**一段弯路必须记下来**：我先写了个表面折叠模拟器，它把 `system/message` 排除在 surface 外，
+于是 7 次换头的 replace 全报「replacement range is not on the current surface」，
+据此得的结论是「这日志只能截断」。拿健康日志 `session-0d635d2c` 跑同一个模拟器，
+它也报错（@5830）——这才发现是工具假阳性。根因是宿主 asar 里 `SURFACE_TYPES` 有九个定义，
+当前 V4 用的是 `lib/types/relationships.js` 那份（含 `system/message`），我挑到了早期 v0 迁移版（三项、不含）。
+
+文档变更：SKILL 与 README 的「红线：绝不手改会话日志」从「坏了就 `cp` 回来，别再修」
+改成「不许增删事件，但只改字段可以修活」，附诊断判据、修法、验证三件套与「先自证工具」那条。
+
 ## 2026-12-01（四轮静态审查）
 
 一天之内四轮外部静态审查。第一轮六条，后三轮各 1–3 条边界，逐条造样本实测后修复。

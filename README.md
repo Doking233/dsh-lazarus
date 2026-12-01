@@ -218,7 +218,21 @@ context ~1085726 tokens (down from ~1546099 before preflight) exceeds the model 
 - **日志是多帧 zstd**。整文件解压只得到第一帧，必须按魔数 `28 B5 2F FD` 切帧逐个解。`rescue.mjs` 里的 `decompressFrames()` 就是干这个的。
 - **seq 必须连续**。DSH 会校验 `seq gap`，伪造事件过不去。会话列表还另有一份 `~/.dsh/storages/workspace.json` 登记，光加文件不会让它出现在侧边栏。
 
-如果非要动日志，**动手前先 `copyFileSync` 一份备份**。我两次能救回来，全靠这个动作。
+还有一条边界要说清：**不许增删事件，但只改字段可以修活。**
+
+2026-12-01 修活过一次：客户端重启后打开就报 `compaction cannot shadow the protected system head`，
+而日志本身坏帧 0、坏行 0、seq 完整。成因是一批**只写了 summary、`compaction/end` 带 `error`** 的失败压缩——
+它们把当时的受保护系统头写进了 `shadowedSeqs`，后来头换了，旧值成了悬空引用。
+修法是把那两条记录的 `shadowedSeqs[0]` 摘掉、`shadowedRange.start` 挪到下一项，**事件一条不动**。
+
+不能靠删事件来修：`seq` 必须等于数组下标，删一条就要给后面几万条重编号并改写所有引用。
+验证要前后对照（改前 N 条犯规、改后 0 条），帧数 / 行数 / 事件数 / 头终值全不变。
+
+**动手前必须先自证工具**：我这次的模拟器挑错了宿主里 `SURFACE_TYPES` 的版本（有九个定义，
+当前用的是含 `system/message` 那份），于是把每次换头都算成违规。拿健康日志跑同一个模拟器也报错，
+才看出是假阳性。判据：模拟器在健康日志上必须零报警。
+
+如果非要动日志，**动手前先 `copyFileSync` 一份备份**。我几次能救回来，全靠这个动作。
 
 另外：**导出的年表同样是敏感文件**。它逐字抄着用户的原话，隐私程度不低于日志本身——
 存本地、别提交到公开仓库、转发前先问。

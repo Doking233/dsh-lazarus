@@ -212,7 +212,45 @@ k 的 origin 与会话不一致时按它的规矩不校准（跨路由/跨 provi
 规则：
 - 动手前先 `cp` 一份带时间戳的备份。**脚本是只读的，不会替你备份**，这一步只能人来，别指望跑一遍命令就有了退路。
 - 真想减重，走产品自己的通道（`dsh-compaction-tool-result-pruner` 生成的 prune），别自己拼 JSON。
-- 已经损坏了：直接 `cp` 备份回来，别再试图修。
+- 不许动事件的增删，**但有一条例外：只改字段、不动数组，可以修活。**
+
+### 例外：`compaction cannot shadow the protected system head`
+
+2026-12-01 实测修活过一次（大姐窗 `session-53a37b4d`，55.6 MB / 47,843 事件）。
+
+**症状**：客户端重启后打开就报
+`SessionFormatError: compaction cannot shadow the protected system head`，
+日志本身没有坏帧、没有坏行、seq 密集完整。
+
+**成因**：有一批压缩**只写下了 `compaction/summary`、`compaction/end` 带 `error`**。
+summary 里 `shadowedSeqs[0]` 和 `shadowedRange.start` 记的是「压缩开始时受保护的那个系统头」，
+而那次压缩根本没成功、头根本没被换掉。等以后真的换头了，旧值就成了指向当前头的悬空引用，
+加载时做完整性校验（`span()` → `seqs.includes(protectedHead)`）一命中就抛。
+
+诊断判据：统计 `compaction/end` 带 `error` 的那批，看它们的 summary 的
+`shadowedSeqs[0]` 是否等于**当前**受保护头的 seq。相等就是它。
+
+**修法（只改两个字段，事件一条不动）**：
+
+```js
+obj.data.shadowedSeqs = obj.data.shadowedSeqs.slice(1)
+obj.data.shadowedRange.start = obj.data.shadowedSeqs[0]
+```
+
+为什么不能删事件：`seq` 必须等于数组下标（`session event seq N is not contiguous`），
+删一条就要给后面几万条重编号、还得同步改 `sourceEventSeqs` 等所有引用，风险大得多。
+
+**验证要有前后对照**，不能只看改完不报错：
+改前应能数出「犯规 N 条」，改后 0 条；帧数、行数、事件数、seq 密集性、受保护头终值全不变；
+逐字段 diff 只落在修改过的那些条目上。这三样都过才算修好。
+
+**动手前必须先自证工具。** 我这次先写了个表面折叠模拟器，它把 `system/message` 排除在 surface 外，
+于是 7 次换头的 replace 全报错。**拿一份健康的日志跑同一个模拟器也报错**，才看出是工具假阳性。
+
+根因是宿主 asar 里 `SURFACE_TYPES` 有九个版本定义，当前 V4 格式用的是
+`lib/types/relationships.js` 那份：`system/message` + `user/message` + `developer/message` +
+`assistant/message` + `tool/result`。早期 v0 迁移版本只有三项、不含 `system/message`，
+挑错版本就会把每次换头都算成违规。**判据：模拟器在健康日志上必须零报警，否则先修模拟器。**
 
 如果目标是「让她能继续说话」而不是「修好这个文件」，那下面的路更短。
 
