@@ -15,7 +15,7 @@ import { zstdCompressSync } from "node:zlib";
 import { writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { decompressFrames, readSession, isInject, scan } from "../scripts/rescue.mjs";
+import { decompressFrames, readSession, isInject, scan, loadInjectPatterns } from "../scripts/rescue.mjs";
 
 const MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 
@@ -113,4 +113,119 @@ test("逐帧解压拿得到所有帧（工具的真不变量，不依赖 Node �
   const joined = r.lines.join("\n");
   assert.ok(joined.includes('"a":1') && joined.includes('"b":2'), "两帧的内容都要在");
   assert.equal(MAGIC.length, 4);
+});
+
+// ── 2026-12-01 知遥审查补的四组用例 ──
+// 这一批钉的是同一个主题：**数据损失不许静默**。
+// 缺帧、缺行、缺号、切错帧，四种形态都要在输出里留下痕迹，
+// 否则「这扇窗只有 4000 事件」和「这扇窗少了 2000 事件」在报告上长得一模一样。
+const NL = String.fromCharCode(10);
+
+test("① 空文件不当成健康的空会话，直接抛错", () => {
+  const { file, cleanup } = tmpFile(Buffer.alloc(0));
+  try {
+    assert.throws(() => readSession(file), /空文件/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("① 零帧文件（有字节但没有 zstd 魔数）直接抛错", () => {
+  const { file, cleanup } = tmpFile(Buffer.from('{"type":"session","seq":0}', "utf8"));
+  try {
+    assert.throws(() => readSession(file), /找不到任何 zstd 帧/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("② 坏 JSON 行被跳过，但计数与行号要报出来", () => {
+  const text = ['{"type":"session","seq":0}', '{"type":"user/message","data":{BROKEN', '{"type":"x","seq":1}'].join(NL);
+  const { file, cleanup } = tmpFile(frame(text));
+  try {
+    const r = readSession(file);
+    assert.equal(r.events.length, 2, "好的两行照常解析");
+    assert.equal(r.malformedLines, 1, "坏行必须计数");
+    assert.deepEqual(r.malformedLineIndexes, [1], "还要指出是第几行");
+  } finally {
+    cleanup();
+  }
+});
+
+test("② scan 把坏行的账带进 integrity", () => {
+  const text = ['{"type":"session","seq":0}', "not json at all", '{"type":"x","seq":1}'].join(NL);
+  const { file, cleanup } = tmpFile(frame(text));
+  try {
+    const r = scan(file, {});
+    assert.equal(r.integrity.malformedLines, 1);
+    assert.match(r.integrity.verdict, /有损伤/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("③ seq 缺号 / 重号 / 乱序三个数都要算出来（不中止扫描）", () => {
+  // 0,1,5,5,3 → 1→5 缺 3 个（2/3/4）；第二个 5 是重号；5→3 是乱序
+  const text = [
+    '{"type":"session","seq":0}',
+    '{"type":"x","seq":1}',
+    '{"type":"x","seq":5}',
+    '{"type":"x","seq":5}',
+    '{"type":"x","seq":3}',
+  ].join(NL);
+  const { file, cleanup } = tmpFile(frame(text));
+  try {
+    const r = scan(file, {});
+    assert.equal(r.integrity.seqGaps, 3, "缺号数 = 跳过的 seq 个数，不是缺口段数");
+    assert.equal(r.integrity.seqDups, 1);
+    assert.equal(r.integrity.seqOutOfOrder, 1);
+    assert.equal(r.events, 5, "有缺口也要照常把扫描跑完");
+    assert.match(r.integrity.verdict, /缺号 3/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("③ 干净日志的 verdict 要写「干净」，别让人猜", () => {
+  const text = ['{"type":"session","seq":0}', '{"type":"x","seq":1}', '{"type":"x","seq":2}'].join(NL);
+  const { file, cleanup } = tmpFile(frame(text));
+  try {
+    const r = scan(file, {});
+    assert.equal(r.integrity.seqGaps, 0);
+    assert.equal(r.integrity.seqDups, 0);
+    assert.equal(r.integrity.seqOutOfOrder, 0);
+    assert.match(r.integrity.verdict, /^干净/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("④ 前面塞一个假魔数：误切必须可发现，不能静默吞掉", () => {
+  // 知遥担心的场景：文件里出现一段长得像 zstd 魔数的字节。
+  // 期望不是「绝不误切」，而是「误切了要报出来」——实测现有实现会把它记进 failedFrames。
+  const junk = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0xde, 0xad, 0xbe, 0xef]);
+  const buf = Buffer.concat([junk, frame('{"type":"session","seq":0}')]);
+  const r = decompressFrames(buf);
+  assert.equal(r.frames, 2, "假魔数会把文件切成两段，这是切帧法的固有代价");
+  assert.ok(r.failed >= 1, "被误切出来的那段必须算坏帧");
+  assert.ok(r.failedFrames.includes(0), "而且要指得出是哪一段");
+  assert.ok(
+    r.lines.some((l) => l.includes('"session"')),
+    "真帧的内容不能因为前面有垃圾就读不出来",
+  );
+});
+
+test("⑥ 注入配置：合法 JSON 但不是数组时，继续试下一个候选而不是提前退出", () => {
+  const dir = mkdtempSync(join(tmpdir(), "laz-inj-"));
+  const bad = join(dir, "a.json");
+  const good = join(dir, "b.json");
+  writeFileSync(bad, JSON.stringify({ patterns: ["对象包起来的写法"] }), "utf8");
+  writeFileSync(good, JSON.stringify(["这条该被读到"]), "utf8");
+  try {
+    const out = loadInjectPatterns([bad, good]);
+    assert.ok(out.includes("这条该被读到"), "前一份格式不对，不该把后一份也挡掉");
+    assert.ok(!out.includes("对象包起来的写法"), "不符合规范的写法不能被吃进白名单");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

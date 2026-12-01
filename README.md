@@ -93,7 +93,7 @@ node scripts/rescue.mjs verify <年表.md> <sid前缀|日志路径>
 |---|---|---|
 | `real` 比预期多 | `isInject` 没覆盖 checkpoint 整段摘要（英文开头 `This is an automatically generated checkpoint…`），被当成真人发言 | 补进白名单，那 19 条不再算真人 |
 | 坏帧静默丢数据 | `scan()` 解构 `readSession()` 时把 `failed` 丢了，输出里根本没有这个字段 | 输出 `framesFailed`，大于 0 时往 stderr 打警告 |
-| `ctx` 估出天文数字 | `chars × 0.9` 累加的是**整份日志的全部历史**，4000 万字符估出 3600 万 token | 改名 `estimateChars` 并注明它只是读不到 `index.db` 时的兜底 |
+| `ctx` 估出天文数字 | `chars × 0.9` 累加的是**整份日志的全部历史**，4000 万字符估出 3600 万 token，而且被填进了 `contextTokens` | 估算值改走 `estimatedTokens`，`contextTokens` / `used` 在非 usage 来源时给 `null`（2026-12-01 知遥审查后改） |
 
 同一个 71 MB 窗口改前改后：
 
@@ -111,25 +111,40 @@ node scripts/rescue.mjs verify <年表.md> <sid前缀|日志路径>
 
 坏帧那条是怎么验的：造一份副本，把第 120 帧中间 8 字节打乱，看它会不会真报出 `有 1/24635 帧解压失败`。只验「平时是 0」不算验过——那只能证明它不吵，不能证明它会叫。
 
-加新格式不用改代码：往 `scripts/inject-patterns.json` 写一个字符串数组，或设 `$LAZARUS_INJECT_PATTERNS` 指向一个 JSON 文件；脚本每次启动读第一个能读到的，读坏了不报错、退回内置表。
+加新格式不用改代码：往 `scripts/inject-patterns.json` 写一个字符串数组，或设 `$LAZARUS_INJECT_PATTERNS` 指向一个 JSON 文件；脚本每次启动读第一个**合法字符串数组**。读到合法 JSON 但不是数组时，会往 stderr 打一行警告并继续找下一个候选（2026-12-01 修：以前 `break` 写在判断外面，一份格式不对就再也不试后面的，静默失效）。
+
+### 三种「读不出来」都必须叫
+
+0 帧的文件、解压成功但 JSON 坏掉的行、seq 缺号——三种都是数据已经丢了，但报告上可以长得跟正常一样。
+
+| 形态 | 现在的行为 |
+|---|---|
+| 空文件 / 找不到 zstd 帧 | `readSession` 直接抛错，不产出「零事件零错误」的空报告 |
+| 解压成功、JSON 坏掉的行 | 跳过但计数：`malformedLines` + `malformedLineIndexes`，同时打 stderr |
+| seq 缺号 / 重号 / 乱序 | `scan()` 输出 `integrity` 段（三个计数 + 缺口样例），**只统计不中止** |
+
+`integrity.verdict` 一句话给结论：干净时写「干净（无坏行、无缺号、无重号、无乱序）」，不干净时把四个数摊开。判据只有一条：**不能让「这扇窗只有 4000 事件」和「这扇窗少了 2000 事件」在输出上长得一样。**
 
 ---
 
 ## 为什么 health 看 pressure，不看进度条
 
-没装 `billion-context` 时这一节只有前半段用得上：`health` 会退化成只按 `contextTokens` 排序，`pressure` / `k` 那几列是空的。
+没装 `billion-context` 时这一节只有前半段用得上：`health` 会按估算的 `pressure` 排序，`contextTokens` 那几列是 `null`。
 
 旧版 `health` 按 `contextTokens` 排序和判级，那个数是**最近一次请求上游回传的 usage**。
 它有个要命的盲区：2026-11-04 有一扇窗 `contextTokens` 只有 271K（26%，界面显示「正常」），
 可它压缩时要重读的原文已经 229 万，`/compact` 连发三次全 400 —— 那扇窗已经死了，health 还在报绿灯。
 
-现在每行给两个口径：
+现在每行给三个口径，**估算和实测不许混**：
 
 | 字段 | 含义 |
 |---|---|
-| `contextTokens` / `used` | 最近一次请求实际发出去多少（进度条读这个） |
+| `contextTokens` / `used` | 只有 `contextTokensSource === "usage"` 才给数：最近一次请求实际发出去多少（进度条读这个）。估算来源一律 `null` |
+| `estimatedTokens` | 估算来源的数（含兜底的字符累加）。它**不冒充** `contextTokens`，谁想用谁自己知道这是估的 |
 | `localEstimate` / `calibratedEstimate` | 本地按历史估的，后者乘过校准因子 |
-| `pressure` | `max(contextTokens, localEstimate × k)`，排序和判级都用它 |
+| `pressure` | `max(contextTokens, localEstimate × k)`，排序和判级都用它。估算也参与——宁可高估，不漏掉危险的 |
+
+`tokensSource` 写明这个数从哪来（`usage` / `estimate` / `估算（全历史累加，仅兜底）` / `未知（日志读不动）`），`note` 再解释一句。2026-12-01 之前 `contextTokens` 会被估算值填满，下游把高估当成结论用；现在要拿预算就只认 `usage`。
 
 `k` 是 `index.db` 里 `calibratedEstimate` 那个比例，**k = 实际 ÷ 估算**（billion-context 的
 `applyEstimateCalibration` 末行是 `raw * k`）。k > 1 表示估算偏低：2026-11-04 实测五扇窗

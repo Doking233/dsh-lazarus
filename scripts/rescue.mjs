@@ -68,7 +68,18 @@ function decompressFrames(buf) {
 
 /** 读一个会话日志，返回事件数组（原样，不做 schema 改写）。 */
 function readSession(file) {
-  const { lines, frames, failed, failedFrames } = decompressFrames(readFileSync(file));
+  const raw = readFileSync(file);
+  const { lines, frames, failed, failedFrames } = decompressFrames(raw);
+  // ① 空文件 / 零帧不是「一个健康的空会话」，是一份读不出来的日志。
+  // 以前这里安静地返回 {events: [], frames: 0, failed: 0}，调用方拿到一份零事件零错误
+  // 的报告——文件损坏伪装成「会话是空的」，正是救援工具最危险的失败方式。
+  // 合法会话日志至少有一行 session 头，所以零帧必然意味着：读错文件，或者文件坏了。
+  if (raw.length === 0) {
+    throw new Error(`${file} 是空文件（0 字节），不是合法会话日志：至少应有一行 session 头`);
+  }
+  if (frames === 0) {
+    throw new Error(`${file} 里找不到任何 zstd 帧（${raw.length} 字节），不是合法会话日志`);
+  }
   if (failed > 0) {
     // 一处警告，四个命令受益：坏帧不为 0 时，下面的账就是少的
     process.stderr.write(
@@ -76,16 +87,36 @@ function readSession(file) {
     );
   }
   const events = [];
-  for (const line of lines) {
-    if (!line.trim()) continue;
+  const malformedLines = [];
+  lines.forEach((line, idx) => {
+    if (!line.trim()) return;
     try {
       events.push(JSON.parse(line));
     } catch {
-      /* 半行或坏行：跳过，不因一行坏掉整份日志 */
+      // 半行或坏行：跳过，不因一行坏掉整份日志。但必须计数上报——
+      // 容错不等于损失可以不可见，否则「事件少了几条」这件事永远没人会发现。
+      malformedLines.push(idx);
     }
+  });
+  if (malformedLines.length > 0) {
+    process.stderr.write(
+      `警告：${file} 有 ${malformedLines.length} 行 JSON 解析失败（解压后行号 ${malformedLines
+        .slice(0, 5)
+        .join(", ")}），这些行里的事件没被读进来\n`,
+    );
   }
   const head = events.find((e) => e.type === "session");
-  return { file, events, frames, failed, failedFrames, declaredVersion: head?.version ?? null, meta: head ?? null };
+  return {
+    file,
+    events,
+    frames,
+    failed,
+    failedFrames,
+    declaredVersion: head?.version ?? null,
+    meta: head ?? null,
+    malformedLines: malformedLines.length,
+    malformedLineIndexes: malformedLines.slice(0, 20),
+  };
 }
 
 function readEvents(file) {
@@ -149,10 +180,11 @@ const INJECT_DEFAULT = [
  * 装了新的记忆/上下文插件带来新注入格式时，往 JSON 里加一条就行，不用改脚本。
  * 加完跑 scan，看 userMessages.realPreview 里还有没有漏网的。
  */
-function loadInjectPatterns() {
+function loadInjectPatterns(extra = []) {
   const out = [...INJECT_DEFAULT];
   const candidates = [];
   if (process.env.LAZARUS_INJECT_PATTERNS) candidates.push(process.env.LAZARUS_INJECT_PATTERNS);
+  candidates.push(...extra);
   try {
     candidates.push(
       createRequire(import.meta.url).resolve("./inject-patterns.json", {
@@ -163,15 +195,23 @@ function loadInjectPatterns() {
     /* 同目录没有 inject-patterns.json 就算了 */
   }
   for (const p of candidates) {
+    let parsed;
     try {
-      const arr = JSON.parse(readFileSync(p, "utf8"));
-      if (Array.isArray(arr)) {
-        for (const s of arr) if (typeof s === "string" && s && !out.includes(s)) out.push(s);
-      }
-      break; // 第一个能读的文件生效
+      parsed = JSON.parse(readFileSync(p, "utf8"));
     } catch {
-      /* 坏文件不炸命令 */
+      // 读不动 / 不是 JSON：换下一个候选
+      continue;
     }
+    if (Array.isArray(parsed)) {
+      for (const s of parsed) if (typeof s === "string" && s && !out.includes(s)) out.push(s);
+      break; // 第一个能读的**合法数组**生效
+    }
+    // 合法 JSON 但不是字符串数组（比如有人包成 {"patterns":[...]}）：
+    // 以前 break 写在 Array.isArray 外面，这一份被跳过之后就再也不试下一个候选了。
+    // 那是静默失效——文件明明读到了、内容却不生效，还没有一句话。
+    process.stderr.write(
+      `警告：${p} 是合法 JSON 但不是字符串数组（顶层是 ${parsed === null ? "null" : Array.isArray(parsed) ? "array" : typeof parsed}），已跳过，继续找下一个候选\n`,
+    );
   }
   return out;
 }
@@ -242,7 +282,8 @@ function textOf(v) {
 
 
 function scan(file, opts = {}) {
-  const { events, frames, failed, failedFrames, declaredVersion } = readSession(file);
+  const { events, frames, failed, failedFrames, declaredVersion, malformedLines, malformedLineIndexes } =
+    readSession(file);
   // 坏帧警告只在 readSession 层打一次（四个命令都受益），这里不再重复打一遍
   const seqs = events.map((e) => e.seq).filter(Number.isFinite);
   const turns = new Set();
@@ -291,6 +332,25 @@ function scan(file, opts = {}) {
   }
   const seqRange = seqs.length ? [seqMin, seqMax] : null;
 
+  // ③ seq 完整性：日志是按 seq 单调写的，缺号/重号/乱序说明中间丢过事件或被拼过。
+  // 只统计不中止——缺口本身不影响后面的账，但它必须出现在报告里，
+  // 否则「这扇窗只有 4000 事件」和「这扇窗少了 2000 事件」在输出上长得一模一样。
+  let seqGaps = 0;
+  let seqDups = 0;
+  let seqOutOfOrder = 0;
+  const gapSamples = [];
+  const seen = new Set();
+  for (let i = 0; i < seqs.length; i++) {
+    const q = seqs[i];
+    if (seen.has(q)) seqDups++;
+    else seen.add(q);
+    if (i > 0 && q < seqs[i - 1]) seqOutOfOrder++;
+    if (i > 0 && q > seqs[i - 1] + 1) {
+      seqGaps += q - seqs[i - 1] - 1;
+      if (gapSamples.length < 5) gapSamples.push(`${seqs[i - 1]}→${q}`);
+    }
+  }
+
   const totalChars =
     Object.values(chars).reduce((a, b) => a + b, 0) + reasoningChars + textChars + toolCallChars;
 
@@ -307,6 +367,20 @@ function scan(file, opts = {}) {
     assistantBlocks: { reasoning: reasoningChars, text: textChars, toolCall: toolCallChars },
     totalChars,
     framesFailed: { count: failed, indexes: failedFrames.slice(0, 20), total: frames },
+    // 解压成功但 JSON 坏掉的行：事件数会比帧里装的少，这个字段是唯一的凭证
+    integrity: {
+      malformedLines: malformedLines ?? 0,
+      malformedLineIndexes: malformedLineIndexes ?? [],
+      seqGaps,
+      seqDups,
+      seqOutOfOrder,
+      seqGapSamples: gapSamples,
+      // 一句话结论：干净时说干净，不干净时把三个数摊开
+      verdict:
+        (malformedLines ?? 0) === 0 && seqGaps === 0 && seqDups === 0 && seqOutOfOrder === 0
+          ? "干净（无坏行、无缺号、无重号、无乱序）"
+          : `有损伤：坏行 ${malformedLines ?? 0} / 缺号 ${seqGaps} / 重号 ${seqDups} / 乱序 ${seqOutOfOrder}`,
+    },
     userMessages: {
       all: userMsgs.length,
       real: real.length,
@@ -540,6 +614,12 @@ function health(opts) {
       }
     }
     const known = Number.isFinite(ctx);
+    // ⑤ 只有 source=usage 的数才是「最近一次请求实测发出去多少」。index.db 里的
+    // contextTokens 也可以是 estimate，兜底那条字符累加更是估算（71 MB 日志会高估三十多倍）。
+    // 以前只要 known 就填进 contextTokens 和 used，下游把高估当成结论用。
+    // 现在分开：实测进 contextTokens/used，估算进 estimatedTokens，两者都不丢。
+    const viaUsage = known && src === "usage";
+    const viaEstimate = known && !viaUsage;
     // level 回答的是「离爆还有多远」，所以要用真正会进窗口的量。
     // localEstimate 是**未校准**的原始估算，billion-context 自己用 k=calibratedEstimate 去乘
     // （applyEstimateCalibration 最后一行 raw*k，k 是「实际 ÷ 估算」）。不乘 k 会低估：
@@ -559,30 +639,37 @@ function health(opts) {
     const levelSrc = pressureTokens === null ? null : estCal > ctxVal ? (k > 0 && originOk ? "est*k" : "est") : "ctx";
     const levelText = pressure === null ? "未知" : pressure >= 0.8 ? "危险" : pressure >= 0.6 ? "偏高" : "正常";
     const level = levelSrc === null ? levelText : levelText + " (" + levelSrc + " " + pressure + ")";
-    const usageOnly = known && src === "usage"; // billion-context 用 usage 时记的是「最近一次请求」
     rows.push({
       session: s.session,
       bytes: s.bytes, // 日志体积 = 这扇窗的历史总量，不是当前上下文，不参与 used 计算
       mtimeMs: s.mtime,
-      contextTokens: known ? ctx : null,
+      // 实测值：只有 usage 来源才给数，估算一律 null（下游读 contextTokens 的人不该拿到估算）
+      contextTokens: viaUsage ? ctx : null,
+      // 估算值单独放，不冒充 contextTokens
+      estimatedTokens: viaEstimate ? ctx : null,
       requests: hit?.requests ?? 0,
       lastInputTokens: hit?.lastInputTokens ?? 0,
       localEstimate: hit?.localEstimate ?? 0,
       calibK: k > 0 && originOk ? Number(k.toFixed(4)) : null,
       calibratedEstimate: estCal || undefined,
       window,
+      // pressure 是「离窗口多远」，估算值也参与——排序靠它，宁可高估也不漏掉危险的
       pressure,
-      used: known ? Number((ctx / window).toFixed(3)) : null,
+      used: viaUsage ? Number((ctx / window).toFixed(3)) : null,
       level,
       tokensSource: src,
       estimateChars: estimateChars || undefined,
-      note: usageOnly
+      note: viaUsage
         ? "这个数来自最近一次请求的 usage，不等于当前上下文大小；要判真实占用看日志体积与压缩记录"
         : estimateChars
-          ? "这个数把全部历史字符累加后估算（" +
+          ? "contextTokens 为 null：这条只有估算。estimatedTokens 是全部历史字符累加后估的（" +
             estimateChars +
-            " 字符），不是当前上下文，也不含 system prompt 与工具定义（稳定区）；真实占用只会更高，排序可信、绝对数别当预算"
-          : undefined,
+            " 字符），不是当前上下文，也不含 system prompt 与工具定义；真实占用只会更高，排序看 pressure，绝对数别当预算"
+          : viaEstimate
+            ? "contextTokens 为 null：index.db 里这条的 contextTokensSource 是 " +
+              (src || "?") +
+              "（估算），不是实测 usage。看 estimatedTokens 与 pressure，别把估算当预算"
+            : undefined,
     });
   }
   // 排序按 pressure（真实压力），不是 used（消息面）。health 的用途是先把最危险的捞出来。
@@ -645,6 +732,7 @@ export {
   readSession,
   readEvents,
   isInject,
+  loadInjectPatterns,
   resolveTarget,
   listSessionFiles,
   scan,
