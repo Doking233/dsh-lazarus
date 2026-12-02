@@ -49,7 +49,7 @@
 
 ---
 
-## 五个命令
+## 六个命令
 
 ```bash
 # 体检：体积账本、注入占比、预算、最后的压缩错误、坏帧计数、real 前 80 字预览
@@ -66,6 +66,9 @@ node scripts/rescue.mjs health [--window 1048576]
 
 # 核年表：把它里面「」引的原话逐条回老日志查，看是不是真出自用户口中
 node scripts/rescue.mjs verify <年表.md> <sid前缀|日志路径>
+
+# 压完 compact、重启前扫「受保护头被遮住」的压缩摘要（坏了退出 1）
+node scripts/rescue.mjs guard  <sid|日志路径>
 ```
 
 `sid` 可以只给前 8 位，例如 `b516a1f7`。也可以直接给 `.jsonl.zstd` 的绝对路径。

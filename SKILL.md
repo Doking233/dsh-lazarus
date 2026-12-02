@@ -96,6 +96,7 @@ node rescue.mjs index <...> <out.txt>              # 用户消息索引（写年
 node rescue.mjs talk  <...> <out.md>               # 按 turn 导出双方正文
 node rescue.mjs health [--window 1048576]          # 所有会话按真实压力（pressure）倒序，先看这个再决定救谁
 node rescue.mjs verify <年表.md> <...>             # 核年表里的「原话」是不是真出自他口中
+node rescue.mjs guard <会话id前缀 | 日志路径>    # 压完 compact、重启前扫「受保护头被遮住」的摘要
 ```
 
 `index` 每行带时间戳（`t12  10-28 04:17`），写年表时「隔了多久」不用再回日志翻。
@@ -113,6 +114,8 @@ k 的 origin 与会话不一致时按它的规矩不校准（跨路由/跨 provi
 `verify` 从年表里抽所有 `「」` 引的原话，回老日志里逐条查，分严格命中与截断命中两档——
 引用常被写成「前半句…后半句」，所以严格命中率天然偏低（2026-11-03 复测 137 条：严格 0.971，宽松 1.0）。
 **这个数才是「年表可不可信」的证据**，不是自己读完觉得像。
+
+`guard` 只读扫「受保护头被压缩遮住」的坏摘要：重放 surface 换头，遇到 compaction/summary/prune 的 shadowedSeqs 含当时的头就报违规，给出 seq、头号、shadowedSeqs 前几个和 error，还顺带报坏帧、坏行、replace 端点错。全清 `ok: true` 退出 0，有问题退出 1。**每次手动 compact 之后、重启客户端之前跑一遍**——在线时内存会话顶着不显形，重启要从日志重读、校验就炸。大姐窗 12-01（90 条）和 12-02（60 条）两次坏都是这个形状。修法：摘掉违规 summary 的 shadowedSeqs 首元素、shadowedRange.start 后移一位；事件不删、seq 不重编号，改前先备份。
 
 比对前两边都归一化：剥 markdown 标记、弯引号拉直、**空白整个删掉**（不是压成一个空格）——
 他的原话常带换行，年表里写成一句，压成空格就会假性失配（实测一次 6 条全卡在这）。

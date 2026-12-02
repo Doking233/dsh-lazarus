@@ -15,7 +15,7 @@ import { zstdCompressSync } from "node:zlib";
 import { writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { decompressFrames, readSession, isInject, scan, loadInjectPatterns } from "../scripts/rescue.mjs";
+import { decompressFrames, readSession, isInject, scan, loadInjectPatterns, guard } from "../scripts/rescue.mjs";
 
 const MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 
@@ -406,4 +406,39 @@ test("③ seqUnusable 与 status 同源：三份样本都不许矛盾", () => {
       cleanup();
     }
   }
+});
+
+
+test("guard：干净会话（含正常压缩）不报违规", () => {
+  const ev = [
+    { type: "session", seq: 0 },
+    { type: "system/message", seq: 1, surfaceOp: "append" },
+    { type: "compaction/summary", seq: 3, data: { shadowedSeqs: [2] } },
+    { type: "system/message", seq: 4, surfaceOp: { op: "replace", startSeq: 1, endSeq: 1 } },
+    { type: "compaction/summary", seq: 6, data: { shadowedSeqs: [5, 3] } },
+  ];
+  const { file, cleanup } = tmpFile(frame(ev.map((e) => JSON.stringify(e)).join("\n")));
+  try {
+    const r = guard(file);
+    assert.equal(r.ok, true);
+    assert.equal(r.violationCount, 0);
+    assert.equal(r.headFinal, 4);
+  } finally { cleanup(); }
+});
+
+test("guard：受保护头被遮住的 summary 必须报出来", () => {
+  const ev = [
+    { type: "session", seq: 0 },
+    { type: "system/message", seq: 1, surfaceOp: "append" },
+    { type: "compaction/summary", seq: 3, data: { shadowedSeqs: [1, 2], shadowedRange: { start: 1 } } },
+  ];
+  const { file, cleanup } = tmpFile(frame(ev.map((e) => JSON.stringify(e)).join("\n")));
+  try {
+    const r = guard(file);
+    assert.equal(r.ok, false);
+    assert.equal(r.violationCount, 1);
+    assert.equal(r.violations[0].head, 1);
+    assert.deepEqual(r.violations[0].shadowedSeqs0, [1, 2]);
+    assert.match(r.hint, /shadowedSeqs/);
+  } finally { cleanup(); }
 });

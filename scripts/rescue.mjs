@@ -7,6 +7,7 @@
 //   node rescue.mjs index  <sid|路径> [out]  导出用户消息索引（带本地时间，先看这个再写年表）
 //   node rescue.mjs verify <年表.md> <sid|路径>  核对年表里「」框的原话是否真出自他口中
 //   node rescue.mjs health [--window N]      所有会话离窗口还有多远（提前发现快死的那扇）
+//   node rescue.mjs guard  <sid|日志路径>     扫「受保护头被遮住」的压缩摘要（压完、重启前跑）
 //
 // sid 可以是会话 id 的前缀（如 b516a1f7），也可以直接给 .jsonl.zstd 的绝对路径。
 // 只读，不写任何日志。
@@ -737,6 +738,53 @@ function health(opts) {
   return { window, source, count: rows.length, sessions: rows };
 }
 
+/**
+ * 扫「受保护头被压缩遮住」的坏摘要（只读，不改日志）。
+ * DSH 加载会话时校验：compaction/summary 的 shadowedSeqs 不能包含当时的受保护系统头。
+ * 有的压缩报了 node-0 拒改的 error 却仍留下 summary，把头写进 shadowedSeqs 首元素；
+ * 在线时内存会话顶着不显形，重启要从日志重读、校验就炸（compaction cannot shadow the protected system head）。
+ * 压完 compact、重启之前跑一遍：ok=false 就趁早修，别等重启炸。
+ */
+function guard(file) {
+  const { events, frames, failed, failedFrames, malformedLines } = readSession(file);
+  let head = null;
+  const headHistory = [];
+  const replaceErrors = [];
+  const violations = [];
+  for (const e of events) {
+    const op = e.surfaceOp;
+    if (op === "append" || op === undefined || op === null) {
+      if ((e.type === "system/message" || e.type === "developer/message") && head === null) head = e.seq;
+    } else if (typeof op === "object") {
+      const s = op.startSeq, en = op.endSeq;
+      if (op.op === "replace" && (s === head || en === head)) {
+        if (s !== head || en !== head) replaceErrors.push({ seq: e.seq, type: e.type, op });
+        else { headHistory.push({ from: head, to: e.seq }); head = e.seq; }
+      }
+    }
+    if (e.type === "compaction/summary" || e.type === "compaction/prune") {
+      const seqs = e.data && e.data.shadowedSeqs;
+      if (Array.isArray(seqs) && seqs.some((x) => x === head)) {
+        violations.push({
+          seq: e.seq, type: e.type, time: e.time, head,
+          shadowedSeqs0: seqs.slice(0, 6),
+          shadowedRangeStart: e.data.shadowedRange && e.data.shadowedRange.start,
+          error: e.data.error ? String(e.data.error).slice(0, 140) : null,
+        });
+      }
+    }
+  }
+  const ok = violations.length === 0 && replaceErrors.length === 0 && failed === 0 && malformedLines === 0;
+  return {
+    ok, file, bytes: statSync(file).size,
+    events: events.length, frames, failed, failedFrames, malformedLines,
+    headFinal: head, headChanges: headHistory.length, headHistory: headHistory.slice(-15),
+    replaceErrorCount: replaceErrors.length, replaceErrors: replaceErrors.slice(0, 10),
+    violationCount: violations.length, violations: violations.slice(0, 30),
+    hint: violations.length ? "有受保护头被遮住的摘要：摘掉这些 summary 的 shadowedSeqs 首元素、shadowedRange.start 后移一位；事件不删、不重编号，改前先备份。" : null,
+  };
+}
+
 /** node:sqlite 在旧版 node 上不存在，用 require 动态取，取不到就抛出由调用方兜住。 */
 function require_db() {
   return createRequire(import.meta.url)("node:sqlite");
@@ -757,6 +805,10 @@ if (isMain) try {
     console.log(JSON.stringify(health(opts), null, 2));
   } else if (cmd === "verify") {
     console.log(JSON.stringify(verify(rest), null, 2));
+  } else if (cmd === "guard") {
+    const report = guard(resolveTarget(rest[0]));
+    console.log(JSON.stringify(report, null, 2));
+    if (!report.ok) process.exitCode = 1;
   } else {
     const opts = {};
     const pos = [];
@@ -779,6 +831,7 @@ if (isMain) try {
           "  node rescue.mjs talk   <sid前缀|日志路径> [out.md]  按 turn 导出双方正文",
           "  node rescue.mjs verify <年表.md> <sid前缀|日志路径> 核对年表里的引号原话是否真出自他口中",
           "  node rescue.mjs health [--window N]                所有会话离窗口还有多远",
+          "  node rescue.mjs guard  <sid|日志路径>                    扫受保护头被遮住的压缩摘要（压完跑）",
         ].join("\n"),
       );
   }
@@ -800,4 +853,5 @@ export {
   talk,
   verify,
   health,
+  guard,
 };
