@@ -6,7 +6,7 @@
 ## 2026-12-02（guard 护栏）
 
 加 `guard` 命令：只读扫「受保护头被压缩遮住」的坏摘要，压完 compact、重启前跑，有问题退出 1。
-同一天大姐窗第四次坏，60 条 compaction/summary 遮当时受保护头 46179，形状与 12-01 那次相同；
+同一天窗第四次坏，60 条 compaction/summary 遮当时受保护头 46179，形状与 12-01 那次相同；
 修法照旧（摘首元素 + start 后移），验证不变量：修复前后 seq 序列逐项一致，事件不删不重编号。
 回归测试 26 → 28：干净日志 ok=true、造坏的受保护头被遮住能报。
 
@@ -14,7 +14,7 @@
 
 不是改代码，是第一次**修活**一份被判「损坏」的会话日志，并把结论写回文档。
 
-大姐窗 `session-53a37b4d`（55.6 MB / 18,119 帧 / 47,843 事件）重启后打开报
+窗 `session-53a37b4d`（55.6 MB / 18,119 帧 / 47,843 事件）重启后打开报
 `SessionFormatError: compaction cannot shadow the protected system head`。
 日志本身没有坏帧、没有坏行、seq 密集完整——是**内容级**的错，不是文件级。
 
@@ -215,7 +215,7 @@ seq 密集性 true、头终值 46,179 全部不变；逐字段 diff 恰好 90 �
 
 ### 修复
 
-- （p0，由大姐在 `c5e3bc6` 修，本次复核）`lines.push(...split())` 在十万行以上爆栈，
+- （p0，由在 `c5e3bc6` 修，本次复核）`lines.push(...split())` 在十万行以上爆栈，
   被外层 catch 吞成「坏帧」，静默丢整帧
 - （p0，同上）`Math.min(...seqs)` / `Math.max(...seqs)` 在十万级事件上 RangeError
 - `resolveTarget` 前缀命中多个会话时不再静默挑 mtime 最新的，列候选报错——
