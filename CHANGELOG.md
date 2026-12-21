@@ -10,6 +10,7 @@
 - `SKILL.md`：五行定位表扩成六行，加整节「⑥ 点开就崩（宿主 OOM）」，照 Doki 的八条检查清单写——先看 FATAL/snapshot 判 OOM 还是损坏、记 mtime 确认宿主没在写、**别猜插件按类型量字节**（附实测字节表与逐日增长）、只清 `data.request.messages` 不删事件、逐帧重压并验帧数/行数/seq/未改行逐字节一致、备份后替换重启验证、禁 `timeline-experimental` 预防、用自带 node 跑脚本。写进两条弯路：猜 `dsh-context`（禁了照样崩）、抬 `NODE_OPTIONS`（Electron-as-node 下 4096→16384 全是 4192MB，自带 node 能到 16576MB）。附恢复 `dsh-context` 的两步收尾坑（只改 disabled 会报 entry not found）。这一节归到「只改字段不动数组可修活」那条例外的新形状。
 - `scripts/rescue.mjs` `scan()` 加 `byTypeBytes` 字段：遍历全部事件按完整 JSON 的 byteLength 分组、降序输出，覆盖 `byTypeChars` 只数三类之外的 `plugin:*`。旧字段语义不动，单独一个循环。
 - `tests/rescue.test.mjs` 28 → 30：一条验按字节降序且中文按 byteLength 不算字符数，一条验 `plugin:timeline/request` 被计入而 `byTypeChars` 仍看不见它。红绿验证过：旧代码配新测试 2 条失败，加字段后 30 全过。
+- `README.md` / `SKILL.md` 同步：README 的死法表从三种补成六种（加吐空流、点开就 OOM）、`scan` 命令注释加 `byTypeBytes`、修活那节补 payload 字段清空这个新形状、测试数八条→30；SKILL 底部测试数八条→30。当天先改了 SKILL/code/tests/CHANGELOG，漏了 README 和 SKILL 底部这两处，回头补齐。
 
 给拉撒路的一句话：别信「崩溃前最后一条相关日志」，信按类型量出来的字节数。
 
