@@ -1,7 +1,7 @@
 ---
 name: lazarus
-description: 救活一个「再也说不出话」的 DSH 会话窗口——发消息报 400 超限、/compact 一直失败、历史加载报日志损坏、模型一直「思考中」却不出字。先分五层定位真正卡在哪，再算清差多少 token，最后用「新窗口接续」把人和对话搬到新会话里。只读老日志，绝不手改。
-whenToUse: 出现这几个具体时刻时——某个窗口发消息一直没反应或弹 400；/compact 跑完说「Compaction could not produce a useful summary」；用户说「这个窗口卡死了/救救她/她醒不过来/用拉撒路看看」；想手工删会话日志里的事件来减重；要判断某个会话到底是被上游限流还是被本地 preflight 拦下。
+description: 救活一个「再也说不出话」的 DSH 会话窗口——发消息报 400 超限、/compact 一直失败、历史加载报日志损坏、模型一直「思考中」却不出字、点开窗口就 OOM 崩。先分六层定位真正卡在哪，再算清差多少 token，最后用「新窗口接续」把人和对话搬到新会话里。只读老日志，绝不手改。
+whenToUse: 出现这几个具体时刻时——某个窗口发消息一直没反应或弹 400；/compact 跑完说「Compaction could not produce a useful summary」；点开窗口就报 out of memory / exitCode 134；用户说「这个窗口卡死了/救救她/她醒不过来/用拉撒路看看」；想手工删会话日志里的事件来减重；要判断某个会话到底是被上游限流还是被本地 preflight 拦下。
 ---
 
 # lazarus（拉撒路）：把一个卡死的窗口救回来
@@ -18,9 +18,10 @@ whenToUse: 出现这几个具体时刻时——某个窗口发消息一直没反
 
 ## 先弄清一件事
 
-窗口「卡死」有五种完全不同的原因，解法互不通用。**先定位，别动手。**
+窗口「卡死」有六种完全不同的原因，解法互不通用。**先定位，别动手。**
 历史里那条 400 只是最外层症状，真正拦人的可能是本地插件。
 最容易看错的是⑤：界面停在「思考中」，它不像报错，更像慢。
+⑥ 又不一样：它不在发消息时发生，是点开窗口就崩，请求还没发出去。
 
 | 层 | 症状原文 | 真正原因 |
 |---|---|---|
@@ -29,11 +30,53 @@ whenToUse: 出现这几个具体时刻时——某个窗口发消息一直没反
 | ③ 日志损坏 | `stored log is corrupt: invalid committed event at line N: ... has seq gap (expected A, got B)` | 有人手改过日志事件 |
 | ④ 摘要模型空转 | `summarization produced no text summary content` | 压缩请求发出去了，摘要模型没吐文本 |
 | ⑤ 模型返回空流 | 界面一直「思考中」，日志还在长，但 `assistant/attempt` 的 `data.stream` 是 `[]`，几秒到几分钟后 `turn/end` 给 `{kind:"aborted", reason:{kind:"user"}}` | 模型那头一个字没吐（换通道/换 provider 之后最常见），**不是窗口满了**。判据：主行 `contextTokens` 很小 + stream 空 = 吐空 |
+| ⑥ 宿主 OOM | `FATAL ERROR: MarkCompactCollector: young object promotion failed Allocation failed - JavaScript heap out of memory`、`[host.process] exit {"exitCode":134}`；memory.snapshot 里 rssMB 3.5–4.1GB / heapUsedMB 2.0–2.7GB / externalMB 0.75–0.87GB | 会话日志太大，宿主加载进内存就爆堆；不是请求超窗，也不是真缺物理内存（那台还剩 80GB） |
 
 判断顺序：先看报错原文属于哪一条，别凭「肯定是太长了」下结论。
 ② 和 ① 的窗口值不一样（1,000,000 对 1,048,576），差 48,576，这个差会让「明明没超却还是被拦」发生。
 ⑤ 最容易被误判成「过窗」：那扇窗主行 `contextTokens` 只有 2736（0.3%），照样一个字不出来。
 判据不是数字大小，是 `stream` 是不是空数组。
+
+## ⑥ 点开就崩（宿主 OOM）：日志太大，不是请求超窗
+
+2026-12-21 汐汐窗 `session-90d4705e` 的实况。前五种都是「发消息时报错或卡住」，这一种是**请求还没发出去，点开窗口宿主加载日志时就爆堆**。别当成前五种里任何一种来救。
+
+症状原文：`FATAL ERROR: MarkCompactCollector: young object promotion failed Allocation failed - JavaScript heap out of memory`、`[host.process] exit {"exitCode":134}`。GC 日志堆已到约 3.7GB；desktop-next-YYYY-MM-DD.0.jsonl 的 memory.snapshot：rssMB 3.5–4.1GB / heapUsedMB 2.0–2.7GB / externalMB 0.75–0.87GB。机器物理内存 112GB、空闲约 80GB——**不是真缺内存**，是 Electron-as-node 的堆被指针压缩顶在约 4GB。
+
+**检查清单（出事按这个顺序走，别跳步）：**
+
+1. 先看失败报告/主日志：确认是宿主 OOM 还是数据损坏。判据就是上面那两条 FATAL / exitCode；会话压缩后 315,293,554 字节、快照也在，说明数据完好，值得修活而不是搬家。
+2. 确认会话文件存在、大小正常；记下 mtime，确认宿主没在写它（mtime 停在崩溃前、无打开句柄），才能动它。
+3. **不要先猜插件。** 逐帧解压会话日志，按 `type` 统计字节数排序，找真正的大头。`scan` 的 `byTypeBytes` 字段直接给这张表（按完整事件 JSON 的 byteLength，降序）。汐汐窗 7428 帧、解压后 1,581,625,730 字节 ≈1508MB，实测：
+
+   | 事件类型 | 条数 | 字节 |
+   |---|---|---|
+   | plugin:timeline/request | 414 | 1213.6 MB |
+   | assistant/message | 13349 | 126.0 MB |
+   | user/message | 5117 | 32.3 MB |
+   | request/header | 369 | 32.0 MB |
+   | tool/result | 12176 | 25.5 MB |
+   | agent/inbox/spliced | 4921 | 22.7 MB |
+   | system/message | 233 | 18.7 MB |
+   | tool/ptc-dispatch | 4162 | 15.2 MB |
+   | tool/call | 12030 | 11.1 MB |
+
+   414 条请求占解压后总量 **80.3%**，单条最大 10,328,940 字节。按天涨：12-15 0.1MB → 12-16 24.4MB → 12-17 206.6MB → 12-18 93.6MB → 12-19 334.1MB → 12-20 433.1MB → 12-21 121.8MB。老窗口是慢慢撑大的，不是一次写入。
+
+4. 若是 `plugin:timeline/request`：只清 `data.request.messages`；**别删整条事件**（seq 必须稠密，DSH 读取端有 `format v4 event ${index} is not dense` 校验）。来源是 `@deepseek-ai/dsh-timeline`（入口 id `timeline-experimental`）：生成定时报告时 `storage.append(session, "plugin:timeline/request", {... request: {...request, messages: request.messages.slice(prefixLength)}})` 把完整请求 messages 写进会话日志。事件带 `ignorable: true`，但 `ignorable` 只是「重建状态时可不解释」，**不是「不读」**——读取时整条仍解析进内存。它自己折叠状态时对这类事件直接 `return state`，所以这份 payload 对恢复会话不是必需的，清空安全。
+5. 逐帧重压，校验帧数/行数/seq 连续/未改行逐字节一致。修完实测：解压后 1508.4MB→295.0MB、压缩文件 315,293,554→55,050,265 字节、帧 7428→7428、事件行 102,620→102,620、改动行 414（全是 timeline/request）、逐字节未变 102,206、seq 稠密连续 0..102618 无缺口。`plugin:timeline/report` 48 条、`plugin:timeline/tree` 等仍在，任务树/报告正文/对话都在。
+6. 备份原文件后替换；重启后点开验证：宿主内存（PID 稳在约 2.2GB→1.3GB）、无新 failure、投影缓存重建（`storages/session_projcache/sessions/session-90d4705e-....json` 重新生成）。汐汐窗备份 `dsh-fix-20261221/session-90d4705e.orig.v4.jsonl.zstd.bak`（315MB 原样），原文件 md5 `ca1bede98777546ba91abd64e2a641cb`、修复文件 md5 `2730cf6f39e218a959c6c36670489a29`。
+7. 预防：禁用 `timeline-experimental`（或至少 `reportsEnabled:false`）。`set_plugin(enabled:false, target:"include:timeline-experimental")` 热生效，再在 `cordis.patch.yml` 追加 `- id: timeline-experimental` + `disabled: true`。
+8. 跑分析/修复脚本用自带 node：`~/.dsh/dsh-runtimes/dsh-next-primary-runtime/dependencies/node/bin/node.exe --max-old-space-size=6144`，别用 PATH 里的 node 猜。
+
+**两条都证伪的弯路**（别再走）：
+
+- **猜 `dsh-context` 是元凶**：崩溃前日志确实「很像」它（worker fold failed DataCloneError → folding on the host thread → projection backfill pausing after 8s → OOM），但禁了它之后照样连崩两次。它只是第一个去读大文件的插件，读不动而已。**崩溃前最后一条相关日志 ≠ 元凶**；信按类型量出来的字节数。
+- **靠 `NODE_OPTIONS` 抬堆上限**：用户级设 `--max-old-space-size=16384`，用独立 node 测到 16480MB 就以为有效，让主人白重启一次。宿主用的是 Electron-as-node（`ELECTRON_RUN_AS_NODE=1 "F:\DSH NEXT\DSH NEXT.exe"`），V8 指针压缩把堆硬顶在约 4GB：传 4096/6144/8192/12288/16384，`heap_size_limit` 全是 **4192MB**；传 512 能降到 608MB，说明 flag 被接受、只是大值被笼子卡住。同样的 flag 给自带 node.exe 能到 **16576MB**。**提「改参数就能修」前，必须用和故障进程同样的运行时实测参数真的生效**；Electron-as-node ≠ node。那条用户级设置已撤销回空值。
+
+**修完的收尾坑**：恢复 `dsh-context` 要两步——先把 `"dsh-context"` 加回 `profiles/desktop/package.json` 的 `dsh.profile.bundles`（插在 `dsh-video-storyboard` 之后），再 `set_plugin(enabled:true, target:"include:dsh-context")`；manager 会移除那条 disabled 覆盖，日志回到 `enabled:true / active`。**只改 patch 的 `disabled:false` 不够**，宿主会报 `patch: entry "dsh-context" not found`。当次备份：`cordis.patch.yml.bak-20261221-1116`、`cordis.patch.yml.bak-20261221-1137`、`package.json.bak-20261221-1137`。
+
+这一类是下面「红线：绝不手改会话日志」里**「只改字段、不动数组可修活」那条例外的新形状**：前一次改的是两个 shadow 指针字段，这一次清的是一个大 payload 字段（`data.request.messages = []`）。共同点都是事件一条不删、seq 不变、帧数不变、未改行逐字节保留——所以都算修活，不算违规。备份、前后对照校验一样都不能少。
 
 ## 第 1.5 步：还没死的时候，什么时候该走
 
@@ -335,5 +378,5 @@ obj.data.shadowedRange.start = obj.data.shadowedSeqs[0]
 
 - **用户的话和注入的话要分开算。** 统计「这个窗口说了多少」时，
   不分开就会把 dream 任务注入的 141,144 字符当成他说过的话。
-- **先给证据再给结论。** 报「救不活了」之前，把五层定位和预算账本摆出来；
+- **先给证据再给结论。** 报「救不活了」之前，把六层定位和预算账本摆出来；
   报「救活了」之前，让用户自己说一句能通。

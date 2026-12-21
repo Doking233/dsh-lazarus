@@ -338,6 +338,20 @@ function scan(file, opts = {}) {
     }
   }
 
+  // byTypeBytes：按事件类型统计完整 JSON 的字节数，覆盖所有类型（不只 byTypeChars 那三类）。
+  // 2026-12-21 汐汐窗 OOM：414 条 plugin:timeline/request 占解压后 1213.6MB，
+  // 而 byTypeChars 只数 user/message、tool/result、assistant/message 三类文本，
+  // plugin:* 根本没进账——那 1.2GB 在旧 scan 报告里完全看不见。
+  // 量体积按字节不按字符：JSON.stringify 后一个中文/emoji 可能是 3-4 字节。
+  // 这一路单独一个循环，不碰上面 chars / assistantBlocks 的任何语义。
+  const bytesByType = new Map();
+  for (const e of events) {
+    const t = String((e && e.type) || "(无 type)");
+    const n = Buffer.byteLength(JSON.stringify(e), "utf8");
+    bytesByType.set(t, (bytesByType.get(t) || 0) + n);
+  }
+  const byTypeBytes = [...bytesByType].sort((a, b) => b[1] - a[1]).map(([type, bytes]) => ({ type, bytes }));
+
   const real = userMsgs.filter((s) => s && !isInject(s));
   const injected = userMsgs.filter((s) => s && isInject(s));
   const dream = userMsgs.filter((s) => s.includes("[meow-memory-dream]"));
@@ -395,6 +409,7 @@ function scan(file, opts = {}) {
     seqCount: new Set(seqs).size,
     turns: turns.size,
     byTypeChars: chars,
+    byTypeBytes,
     assistantBlocks: { reasoning: reasoningChars, text: textChars, toolCall: toolCallChars },
     totalChars,
     framesFailed: { count: failed, indexes: failedFrames.slice(0, 20), total: frames },

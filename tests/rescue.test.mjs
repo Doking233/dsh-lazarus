@@ -442,3 +442,44 @@ test("guard：受保护头被遮住的 summary 必须报出来", () => {
     assert.match(r.hint, /shadowedSeqs/);
   } finally { cleanup(); }
 });
+
+// ── 2026-12-21 汐汐窗 OOM 补的两组用例 ──
+// byTypeBytes 要覆盖全部事件类型、按字节降序；plugin:* 这类不进 byTypeChars 的
+// 必须在这一路里看得见（那次 1213.6MB 就是 plugin:timeline/request，旧报告里完全缺席）。
+test("byTypeBytes：覆盖全部类型，按完整 JSON 字节数降序", () => {
+  const ev = [
+    { type: "session", version: 4 },
+    { type: "small", seq: 1, data: { x: "a" } },
+    { type: "big", seq: 2, data: { x: "中".repeat(200) } }, // 中文一个字 3 字节，量字节不是量字符
+    { type: "mid", seq: 3, data: { x: "b".repeat(50) } },
+  ];
+  const { file, cleanup } = tmpFile(frame(ev.map((e) => JSON.stringify(e)).join(NL)));
+  try {
+    const r = scan(file, {});
+    const types = r.byTypeBytes.map((x) => x.type);
+    assert.deepEqual(types, ["big", "mid", "small", "session"], "必须按字节降序，不是按条数或字母");
+    const expect = new Map(ev.map((e) => [e.type, Buffer.byteLength(JSON.stringify(e), "utf8")]));
+    for (const row of r.byTypeBytes) {
+      assert.equal(row.bytes, expect.get(row.type), `${row.type} 的字节数应是完整 JSON 的 byteLength`);
+    }
+    assert.ok(r.byTypeBytes[0].bytes > 200 * 3, "中文按字节算不是按字符算");
+  } finally { cleanup(); }
+});
+
+test("byTypeBytes：plugin:timeline/request 被算进去，且 byTypeChars 看不见它", () => {
+  const big = { type: "plugin:timeline/request", seq: 1, ignorable: true, data: { request: { messages: [{ role: "user", content: "x".repeat(5000) }] } } };
+  const ev = [
+    { type: "session", version: 4 },
+    big,
+    { type: "user/message", seq: 2, data: { content: "hi" } },
+  ];
+  const { file, cleanup } = tmpFile(frame(ev.map((e) => JSON.stringify(e)).join(NL)));
+  try {
+    const r = scan(file, {});
+    const row = r.byTypeBytes.find((x) => x.type === "plugin:timeline/request");
+    assert.ok(row, "plugin:timeline/request 必须出现在 byTypeBytes 里");
+    assert.equal(row.bytes, Buffer.byteLength(JSON.stringify(big), "utf8"), "按完整事件 JSON 计字节");
+    assert.equal(r.byTypeBytes[0].type, "plugin:timeline/request", "它该是最大的那一类");
+    assert.ok(!r.byTypeChars["plugin:timeline/request"], "旧字段 byTypeChars 仍然只数那三类，不数 plugin:*");
+  } finally { cleanup(); }
+});
